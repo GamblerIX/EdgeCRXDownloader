@@ -75,6 +75,14 @@ jobs:
         with:
           with-rust: 'true'
 
+      - name: Check Rust formatting
+        working-directory: tauri/src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: Run Rust lint checks
+        working-directory: tauri/src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+
       - name: Build desktop app without installer bundle
         working-directory: tauri
         run: npm run tauri:build -- --no-bundle

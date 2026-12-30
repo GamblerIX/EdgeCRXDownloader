@@ -14,7 +14,8 @@ from typing import Optional
 
 DIRECT_ID_PATTERN = re.compile(r"^[a-z]{32}$")
 STORE_URL_PATTERN = re.compile(
-    r"microsoftedge\.microsoft\.com/addons/detail/[^/]+/([a-z]{32})", re.IGNORECASE
+    r"^(?:https?://)?microsoftedge\.microsoft\.com/addons/detail/[^/?#]+/([a-z]{32})(?:[/?#]|$)",
+    re.IGNORECASE,
 )
 
 

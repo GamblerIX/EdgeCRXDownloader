@@ -1,7 +1,10 @@
 use std::{
   path::{Path, PathBuf},
-  sync::LazyLock,
-  time::Duration,
+  sync::{
+    atomic::{AtomicU64, Ordering},
+    LazyLock,
+  },
+  time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use regex::Regex;
@@ -11,8 +14,7 @@ use tokio::{fs, io::AsyncWriteExt};
 
 use crate::{
   domain::{
-    DownloadEvent, DownloadFailure, DownloadInput, DownloadOutcome, DownloadSummary,
-    DownloadTarget,
+    DownloadEvent, DownloadFailure, DownloadInput, DownloadOutcome, DownloadSummary, DownloadTarget,
   },
   error::DownloadError,
 };
@@ -20,6 +22,7 @@ use crate::{
 const EDGE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 const CRX_MAGIC: &[u8; 4] = b"Cr24";
 const DOWNLOAD_URL_TEMPLATE: &str = "https://edge.microsoft.com/extensionwebstorebase/v1/crx?response=redirect&prod=chromiumcrx&prodchannel=&x=id%3D{ID}%26installsource%3Dondemand%26uc";
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[tauri::command]
 pub async fn download_extensions(
@@ -60,26 +63,26 @@ async fn download_extensions_inner(
   for (index, input) in inputs.into_iter().enumerate() {
     let item_index = index + 1;
     match resolve_target(&input) {
-      Ok(target) => match download_one(&client, &save_dir, &target, item_index, total, &progress)
-        .await
-      {
-        Ok(outcome) => succeeded.push(outcome),
-        Err(error) => {
-          let reason = error.to_string();
-          failed.push(DownloadFailure {
-            line_number: input.line_number,
-            input: input.value.clone(),
-            reason: reason.clone(),
-          });
-          let _ = progress.send(DownloadEvent::ItemFailed {
-            index: item_index,
-            total,
-            line_number: input.line_number,
-            input: input.value,
-            reason,
-          });
+      Ok(target) => {
+        match download_one(client, &save_dir, &target, item_index, total, &progress).await {
+          Ok(outcome) => succeeded.push(outcome),
+          Err(error) => {
+            let reason = error.to_string();
+            failed.push(DownloadFailure {
+              line_number: input.line_number,
+              input: input.value.clone(),
+              reason: reason.clone(),
+            });
+            let _ = progress.send(DownloadEvent::ItemFailed {
+              index: item_index,
+              total,
+              line_number: input.line_number,
+              input: input.value,
+              reason,
+            });
+          }
         }
-      },
+      }
       Err(error) => {
         let reason = error.to_string();
         failed.push(DownloadFailure {
@@ -118,11 +121,23 @@ static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
     .expect("failed to build HTTP client")
 });
 
+fn unique_temp_path(save_dir: &Path, file_name: &str) -> PathBuf {
+  let timestamp = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .unwrap_or_default()
+    .as_nanos();
+  let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+  save_dir.join(format!(".{file_name}.{timestamp}.{counter}.partial"))
+}
+
 fn resolve_target(input: &DownloadInput) -> Result<DownloadTarget, DownloadError> {
-static DIRECT_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-z]{32}$").unwrap());
-static URL_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"microsoftedge\.microsoft\.com/addons/detail/[^/]+/([a-z]{32})").unwrap());
+  static DIRECT_PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z]{32}$").unwrap());
+  static URL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+      r"^(?:https?://)?microsoftedge\.microsoft\.com/addons/detail/[^/?#]+/([a-z]{32})(?:[/?#]|$)",
+    )
+    .unwrap()
+  });
 
   let normalized = input.value.trim().to_lowercase();
 
@@ -166,7 +181,7 @@ async fn download_one(
 ) -> Result<DownloadOutcome, DownloadError> {
   let file_name = format!("{}.crx", target.extension_id);
   let output_path = save_dir.join(&file_name);
-  let temp_path = save_dir.join(format!("{}.partial", file_name));
+  let temp_path = unique_temp_path(save_dir, &file_name);
   let download_url = DOWNLOAD_URL_TEMPLATE.replace("{ID}", &target.extension_id);
 
   let _ = progress.send(DownloadEvent::ItemStarted {
@@ -187,10 +202,6 @@ async fn download_one(
     return Err(DownloadError::HttpStatus(response.status().as_u16()));
   }
 
-  if temp_path.exists() {
-    let _ = fs::remove_file(&temp_path).await;
-  }
-
   let total_bytes = response.content_length();
   let mut downloaded_bytes = 0_u64;
   let mut file = fs::File::create(&temp_path)
@@ -203,9 +214,9 @@ async fn download_one(
       .await
       .map_err(|error| DownloadError::Network(error.to_string()))?
     {
-      file.write_all(&chunk)
-        .await
-        .map_err(|error| DownloadError::FileWrite(format!("{} ({})", temp_path.display(), error)))?;
+      file.write_all(&chunk).await.map_err(|error| {
+        DownloadError::FileWrite(format!("{} ({})", temp_path.display(), error))
+      })?;
 
       downloaded_bytes += chunk.len() as u64;
       let _ = progress.send(DownloadEvent::ItemProgress {
@@ -217,7 +228,8 @@ async fn download_one(
       });
     }
 
-    file.flush()
+    file
+      .flush()
       .await
       .map_err(|error| DownloadError::FileWrite(format!("{} ({})", temp_path.display(), error)))?;
 
@@ -234,37 +246,67 @@ async fn download_one(
 
   // Validate CRX magic bytes to detect error pages served with 2xx status.
   let mut magic_buf = [0u8; 4];
-  {
+  let magic_result: Result<(), DownloadError> = async {
     let mut f = fs::File::open(&temp_path)
       .await
       .map_err(|error| DownloadError::FileWrite(format!("{} ({})", temp_path.display(), error)))?;
     use tokio::io::AsyncReadExt;
-    f.read_exact(&mut magic_buf)
-      .await
-      .map_err(|_| DownloadError::FileWrite("下载的文件过小，可能不是有效的 CRX 文件".to_string()))?;
+    f.read_exact(&mut magic_buf).await.map_err(|_| {
+      DownloadError::FileWrite("下载的文件过小，可能不是有效的 CRX 文件".to_string())
+    })?;
+    Ok(())
+  }
+  .await;
+
+  if let Err(error) = magic_result {
+    let _ = fs::remove_file(&temp_path).await;
+    return Err(error);
   }
 
   if &magic_buf != CRX_MAGIC {
     let _ = fs::remove_file(&temp_path).await;
-    return Err(DownloadError::FileWrite("文件头不匹配 CRX 格式，服务器可能返回了错误页面".to_string()));
+    return Err(DownloadError::FileWrite(
+      "文件头不匹配 CRX 格式，服务器可能返回了错误页面".to_string(),
+    ));
   }
 
-  if output_path.exists() {
-    fs::remove_file(&output_path)
-      .await
-      .map_err(|error| DownloadError::Rename(format!("{} ({})", output_path.display(), error)))?;
-  }
+  // Rename directly first so Unix keeps the replacement atomic. Windows may
+  // reject replacing an existing file, so retry after removing that file.
+  if let Err(error) = fs::rename(&temp_path, &output_path).await {
+    let can_retry = matches!(
+      error.kind(),
+      std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+    ) && fs::try_exists(&output_path).await.unwrap_or(false);
 
-  fs::rename(&temp_path, &output_path)
-    .await
-    .map_err(|error| {
-      DownloadError::Rename(format!(
+    if !can_retry {
+      let _ = fs::remove_file(&temp_path).await;
+      return Err(DownloadError::Rename(format!(
         "{} -> {} ({})",
         temp_path.display(),
         output_path.display(),
         error
-      ))
-    })?;
+      )));
+    }
+
+    if let Err(remove_error) = fs::remove_file(&output_path).await {
+      let _ = fs::remove_file(&temp_path).await;
+      return Err(DownloadError::Rename(format!(
+        "{} ({})",
+        output_path.display(),
+        remove_error
+      )));
+    }
+
+    if let Err(rename_error) = fs::rename(&temp_path, &output_path).await {
+      let _ = fs::remove_file(&temp_path).await;
+      return Err(DownloadError::Rename(format!(
+        "{} -> {} ({})",
+        temp_path.display(),
+        output_path.display(),
+        rename_error
+      )));
+    }
+  }
 
   let _ = progress.send(DownloadEvent::ItemSucceeded {
     index,

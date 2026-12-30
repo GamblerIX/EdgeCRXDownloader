@@ -50,6 +50,20 @@ class TestExtractExtensionId:
     def test_random_url_returns_none(self) -> None:
         assert extract_extension_id("https://example.com") is None
 
+    def test_wrong_host_returns_none(self) -> None:
+        url = (
+            "https://evil.example/microsoftedge.microsoft.com/addons/detail/"
+            "some-name/iikmkjmpaadaobahmlepeloendndfphd"
+        )
+        assert extract_extension_id(url) is None
+
+    def test_similar_host_returns_none(self) -> None:
+        url = (
+            "https://microsoftedge.microsoft.com.evil.example/addons/detail/"
+            "some-name/iikmkjmpaadaobahmlepeloendndfphd"
+        )
+        assert extract_extension_id(url) is None
+
 
 # ---------------------------------------------------------------------------
 # parse_extension_inputs

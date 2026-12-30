@@ -5,7 +5,7 @@ export interface DownloadInputPayload {
 
 const DIRECT_ID_PATTERN = /^[a-z]{32}$/
 const STORE_URL_PATTERN =
-  /microsoftedge\.microsoft\.com\/addons\/detail\/[^/]+\/([a-z]{32})/i
+  /^(?:https?:\/\/)?microsoftedge\.microsoft\.com\/addons\/detail\/[^/?#]+\/([a-z]{32})(?:[/?#]|$)/i
 
 export function extractExtensionId(value: string): string | null {
   const normalized = value.trim().toLowerCase()

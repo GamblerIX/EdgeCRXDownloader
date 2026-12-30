@@ -151,38 +151,46 @@ def download_one(
     )
     temp_path = Path(temp_path_str)
 
-    on_progress(DownloadEvent(
-        event_type=EventType.ITEM_STARTED,
-        index=index, total=total,
-        line_number=target.line_number,
-        extension_id=target.extension_id,
-        file_name=file_name,
-    ))
-
     try:
+        on_progress(DownloadEvent(
+            event_type=EventType.ITEM_STARTED,
+            index=index, total=total,
+            line_number=target.line_number,
+            extension_id=target.extension_id,
+            file_name=file_name,
+        ))
+
         url = DOWNLOAD_URL_TEMPLATE.replace("{id}", target.extension_id)
-        resp = session.get(url, stream=True, timeout=REQUEST_TIMEOUT)
+        # Keep the response scoped so the connection is always released back
+        # to the session, including when streaming or validation fails.
+        with session.get(url, stream=True, timeout=REQUEST_TIMEOUT) as resp:
+            if not resp.ok:
+                raise DownloadError(f"HTTP 响应异常：{resp.status_code}")
 
-        if not resp.ok:
-            raise DownloadError(f"HTTP 响应异常：{resp.status_code}")
+            total_bytes: Optional[int] = None
+            content_length = resp.headers.get("Content-Length")
+            if content_length and content_length.isdigit():
+                total_bytes = int(content_length)
 
-        total_bytes: Optional[int] = None
-        content_length = resp.headers.get("Content-Length")
-        if content_length and content_length.isdigit():
-            total_bytes = int(content_length)
-
-        downloaded_bytes = 0
-        with os.fdopen(temp_fd, "wb") as fh:
-            for chunk in resp.iter_content(chunk_size=CHUNK_SIZE):
-                fh.write(chunk)
-                downloaded_bytes += len(chunk)
-                on_progress(DownloadEvent(
-                    event_type=EventType.ITEM_PROGRESS,
-                    index=index, total=total,
-                    line_number=target.line_number,
-                    downloaded_bytes=downloaded_bytes,
-                    total_bytes=total_bytes,
-                ))
+            downloaded_bytes = 0
+            with os.fdopen(temp_fd, "wb") as fh:
+                # ``fdopen`` now owns the descriptor.  Mark it as transferred
+                # so an exception after this point cannot close a reused fd.
+                temp_fd = -1
+                # ``iter_content`` may yield keep-alive empty chunks.  Ignore
+                # those so progress and the byte count describe actual data.
+                for chunk in resp.iter_content(chunk_size=CHUNK_SIZE):
+                    if not chunk:
+                        continue
+                    fh.write(chunk)
+                    downloaded_bytes += len(chunk)
+                    on_progress(DownloadEvent(
+                        event_type=EventType.ITEM_PROGRESS,
+                        index=index, total=total,
+                        line_number=target.line_number,
+                        downloaded_bytes=downloaded_bytes,
+                        total_bytes=total_bytes,
+                    ))
 
         # Validate CRX magic bytes
         with open(temp_path, "rb") as fh:
@@ -194,10 +202,10 @@ def download_one(
         if magic != CRX_MAGIC:
             raise DownloadError("文件头不匹配 CRX 格式，服务器可能返回了错误页面")
 
-        # Atomic replace
-        if output_path.exists():
-            output_path.unlink()
-        temp_path.rename(output_path)
+        # ``os.replace`` atomically overwrites an existing file.  Unlinking
+        # first briefly removes a previously successful download and can race
+        # with readers or another invocation of the app.
+        os.replace(temp_path, output_path)
 
         outcome = DownloadOutcome(
             line_number=target.line_number,
@@ -218,6 +226,13 @@ def download_one(
 
     except Exception:
         # Clean up temp file on error
+        # If the response failed before ``os.fdopen`` took ownership, close
+        # the descriptor returned by ``mkstemp`` to avoid leaking a handle.
+        if temp_fd >= 0:
+            try:
+                os.close(temp_fd)
+            except OSError:
+                pass
         try:
             if temp_path.exists():
                 temp_path.unlink()
@@ -245,48 +260,52 @@ def download_extensions(
     if not inputs:
         raise DownloadError("输入不能为空")
 
-    save_path = Path(save_dir.strip())
-    if not str(save_path):
+    normalized_save_dir = save_dir.strip()
+    if not normalized_save_dir:
         raise DownloadError("保存目录无效：路径为空")
+    save_path = Path(normalized_save_dir)
 
     save_path.mkdir(parents=True, exist_ok=True)
 
     session = _build_session()
-    total = len(inputs)
+    try:
+        total = len(inputs)
 
-    on_progress(DownloadEvent(
-        event_type=EventType.BATCH_STARTED,
-        total=total,
-    ))
+        on_progress(DownloadEvent(
+            event_type=EventType.BATCH_STARTED,
+            total=total,
+        ))
 
-    succeeded: list[DownloadOutcome] = []
-    failed: list[DownloadFailure] = []
+        succeeded: list[DownloadOutcome] = []
+        failed: list[DownloadFailure] = []
 
-    for idx, inp in enumerate(inputs):
-        item_index = idx + 1
-        try:
-            target = resolve_target(inp)
-            outcome = download_one(session, save_path, target, item_index, total, on_progress)
-            succeeded.append(outcome)
-        except (DownloadError, requests.RequestException, OSError) as exc:
-            reason = str(exc)
-            failed.append(DownloadFailure(
-                line_number=inp.line_number,
-                input_value=inp.value,
-                reason=reason,
-            ))
-            on_progress(DownloadEvent(
-                event_type=EventType.ITEM_FAILED,
-                index=item_index, total=total,
-                line_number=inp.line_number,
-                input_value=inp.value,
-                reason=reason,
-            ))
+        for idx, inp in enumerate(inputs):
+            item_index = idx + 1
+            try:
+                target = resolve_target(inp)
+                outcome = download_one(session, save_path, target, item_index, total, on_progress)
+                succeeded.append(outcome)
+            except (DownloadError, requests.RequestException, OSError) as exc:
+                reason = str(exc)
+                failed.append(DownloadFailure(
+                    line_number=inp.line_number,
+                    input_value=inp.value,
+                    reason=reason,
+                ))
+                on_progress(DownloadEvent(
+                    event_type=EventType.ITEM_FAILED,
+                    index=item_index, total=total,
+                    line_number=inp.line_number,
+                    input_value=inp.value,
+                    reason=reason,
+                ))
 
-    return DownloadSummary(
-        total=total,
-        success_count=len(succeeded),
-        failure_count=len(failed),
-        succeeded=succeeded,
-        failed=failed,
-    )
+        return DownloadSummary(
+            total=total,
+            success_count=len(succeeded),
+            failure_count=len(failed),
+            succeeded=succeeded,
+            failed=failed,
+        )
+    finally:
+        session.close()
