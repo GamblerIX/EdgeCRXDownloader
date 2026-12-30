@@ -42,9 +42,13 @@ function syncCargoVersion(version) {
   }
 
   const nextVersionLine = `version = "${version}"`;
-  const changed = lines[packageVersionIndex] !== nextVersionLine;
   lines[packageVersionIndex] = nextVersionLine;
-  fs.writeFileSync(cargoTomlPath, `${lines.join('\n')}\n`);
+  const nextCargoToml = `${lines.join('\n').replace(/\n+$/, '')}\n`;
+  const changed = cargoToml !== nextCargoToml;
+
+  if (changed) {
+    fs.writeFileSync(cargoTomlPath, nextCargoToml);
+  }
 
   return changed;
 }

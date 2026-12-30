@@ -1,7 +1,7 @@
 export default defineNuxtConfig({
   compatibilityDate: '2025-05-15',
   devtools: { enabled: true },
-  ssr: false,
+  ssr: true,
   css: ['~/assets/css/main.css'],
   app: {
     head: {
@@ -21,11 +21,19 @@ export default defineNuxtConfig({
   vite: {
     clearScreen: false,
     envPrefix: ['VITE_', 'TAURI_'],
+    build: {
+      modulePreload: {
+        polyfill: false
+      }
+    },
     server: {
       strictPort: true
     }
   },
   ignore: ['**/src-tauri/**'],
+  experimental: {
+    payloadExtraction: 'client'
+  },
   nitro: {
     preset: 'static'
   }
